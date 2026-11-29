@@ -4,10 +4,13 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd -P)"
 DIST="$REPO_ROOT/dist"
+SOURCE_ROOTS=(branding wallpapers boot desktop login-screen screenshots fonts)
+WALLPAPER_WIDTHS=(480 960 1920)
+WALLPAPER_QUALITIES=(80 82 85)
 
 require_tools() {
     local tool
-    for tool in dirname find mkdir cp mktemp rm stat sort awk rsvg-convert cwebp; do
+    for tool in find mkdir cp mktemp rm sort awk rsvg-convert cwebp; do
         if ! command -v "$tool" >/dev/null 2>&1; then
             printf 'Error: required tool not found: %s\n' "$tool" >&2
             exit 1
@@ -15,221 +18,13 @@ require_tools() {
     done
 }
 
-require_tools
-
-for input_dir in \
-    "$REPO_ROOT/branding/logos/favicon" \
-    "$REPO_ROOT/branding/logos/website" \
-    "$REPO_ROOT/branding/logos/main" \
-    "$REPO_ROOT/wallpapers/website"
-do
-    if [[ ! -d "$input_dir" ]]; then
-        printf 'Error: required input directory not found: %s\n' "$input_dir" >&2
-        exit 1
-    fi
-done
-
-TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/catyos-artwork-opt.XXXXXX")"
-trap 'rm -rf -- "$TEMP_DIR"' EXIT
-
-find "$REPO_ROOT/branding/logos/favicon" -type f -iname '*.svg' -print0 > "$TEMP_DIR/favicon.list"
-find "$REPO_ROOT/branding/logos/website" -type f -iname '*.svg' -print0 > "$TEMP_DIR/logo-website.list"
-find "$REPO_ROOT/branding/logos/main" -type f -iname '*.svg' -print0 > "$TEMP_DIR/logo-main.list"
-find "$REPO_ROOT/wallpapers/website" -type f -iname '*.svg' -print0 > "$TEMP_DIR/wallpapers.list"
-
-declare -a favicon_sources=()
-declare -a website_logo_sources=()
-declare -a main_logo_sources=()
-declare -a wallpaper_sources=()
-declare -a screenshot_sources=()
-mapfile -d '' -t favicon_sources < "$TEMP_DIR/favicon.list"
-mapfile -d '' -t website_logo_sources < "$TEMP_DIR/logo-website.list"
-mapfile -d '' -t main_logo_sources < "$TEMP_DIR/logo-main.list"
-mapfile -d '' -t wallpaper_sources < "$TEMP_DIR/wallpapers.list"
-
-if [[ -d "$REPO_ROOT/screenshots" ]]; then
-    find "$REPO_ROOT/screenshots" -type f \
-        \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' \) \
-        -print0 > "$TEMP_DIR/screenshots.list"
-    mapfile -d '' -t screenshot_sources < "$TEMP_DIR/screenshots.list"
-fi
-
-declare -a planned_outputs=()
-declare -a planned_sources=()
-collision_found=0
-
-plan_output() {
-    local output="$1"
-    local source="$2"
-    local i
-
-    for ((i = 0; i < ${#planned_outputs[@]}; i++)); do
-        if [[ "${planned_outputs[$i]}" == "$output" ]]; then
-            printf 'Error: output filename collision:\n  %s\n  %s\n  -> %s\n' \
-                "${planned_sources[$i]}" "$source" "$output" >&2
-            collision_found=1
-            return
-        fi
-    done
-
-    planned_outputs+=("$output")
-    planned_sources+=("$source")
+find_images() {
+    find "$1" -type f \
+        \( -iname '*.svg' -o -iname '*.png' -o -iname '*.jpg' \
+           -o -iname '*.jpeg' -o -iname '*.webp' -o -iname '*.tif' \
+           -o -iname '*.tiff' \) \
+        -print0
 }
-
-for source in "${favicon_sources[@]}"; do
-    relative="${source#"$REPO_ROOT/branding/logos/favicon/"}"
-    plan_output "$DIST/branding/logos/favicon/$relative" "$source"
-done
-for source in "${website_logo_sources[@]}"; do
-    relative="${source#"$REPO_ROOT/branding/logos/website/"}"
-    plan_output "$DIST/branding/logos/website/$relative" "$source"
-done
-for source in "${main_logo_sources[@]}"; do
-    relative="${source#"$REPO_ROOT/branding/logos/main/"}"
-    plan_output "$DIST/branding/logos/main/$relative" "$source"
-done
-
-declare -a wallpaper_widths=(480 960 1920)
-declare -a wallpaper_qualities=(80 82 85)
-for source in "${wallpaper_sources[@]}"; do
-    relative="${source#"$REPO_ROOT/wallpapers/website/"}"
-    stem="${relative%.*}"
-    for width in "${wallpaper_widths[@]}"; do
-        plan_output "$DIST/wallpapers/website/${stem}-${width}.webp" "$source"
-    done
-done
-
-for source in "${screenshot_sources[@]}"; do
-    relative="${source#"$REPO_ROOT/screenshots/"}"
-    stem="${relative%.*}"
-    plan_output "$DIST/screenshots/${stem}.webp" "$source"
-done
-
-if (( collision_found )); then
-    printf 'Error: resolve output collisions before generating assets.\n' >&2
-    exit 1
-fi
-
-owned_output_dirs=(
-    "$DIST/branding/logos/favicon"
-    "$DIST/branding/logos/website"
-    "$DIST/branding/logos/main"
-    "$DIST/wallpapers/website"
-    "$DIST/screenshots"
-)
-
-check_directory_path() {
-    local path="$1"
-    if [[ -L "$path" ]]; then
-        printf 'Error: refusing to write through symlink: %s\n' "$path" >&2
-        exit 1
-    fi
-    if [[ -e "$path" && ! -d "$path" ]]; then
-        printf 'Error: expected a directory but found a non-directory: %s\n' "$path" >&2
-        exit 1
-    fi
-}
-
-check_directory_path "$DIST"
-check_directory_path "$DIST/branding"
-check_directory_path "$DIST/branding/logos"
-check_directory_path "$DIST/wallpapers"
-for output_dir in "${owned_output_dirs[@]}"; do
-    check_directory_path "$output_dir"
-done
-
-# These output directories are owned by this script; clearing them drops stale generated assets.
-rm -rf -- "${owned_output_dirs[@]}"
-mkdir -p -- "${owned_output_dirs[@]}"
-
-copied_svgs=0
-generated_webps=0
-conversion_failures=0
-
-copy_svg_group() {
-    local source_root="$1"
-    local output_root="$2"
-    shift 2
-    local source relative output original_size generated_size
-
-    for source in "$@"; do
-        relative="${source#"$source_root/"}"
-        output="$output_root/$relative"
-        mkdir -p -- "${output%/*}"
-        if ! cp -- "$source" "$output"; then
-            printf 'Error: failed to copy SVG: %s -> %s\n' "$source" "$output" >&2
-            conversion_failures=$((conversion_failures + 1))
-            continue
-        fi
-        original_size="$(stat -c '%s' -- "$source")"
-        generated_size="$(stat -c '%s' -- "$output")"
-        printf 'Copied SVG: %s -> %s (%s -> %s bytes)\n' \
-            "$source" "${output#"$REPO_ROOT/"}" "$original_size" "$generated_size"
-        copied_svgs=$((copied_svgs + 1))
-    done
-}
-
-copy_svg_group "$REPO_ROOT/branding/logos/favicon" "$DIST/branding/logos/favicon" "${favicon_sources[@]}"
-copy_svg_group "$REPO_ROOT/branding/logos/website" "$DIST/branding/logos/website" "${website_logo_sources[@]}"
-copy_svg_group "$REPO_ROOT/branding/logos/main" "$DIST/branding/logos/main" "${main_logo_sources[@]}"
-
-for source in "${wallpaper_sources[@]}"; do
-    relative="${source#"$REPO_ROOT/wallpapers/website/"}"
-    stem="${relative%.*}"
-    for i in "${!wallpaper_widths[@]}"; do
-        width="${wallpaper_widths[$i]}"
-        quality="${wallpaper_qualities[$i]}"
-        output="$DIST/wallpapers/website/${stem}-${width}.webp"
-        temporary_png="$(mktemp "$TEMP_DIR/wallpaper.XXXXXX.png")"
-        mkdir -p -- "${output%/*}"
-
-        if ! rsvg-convert -f png -w "$width" -o "$temporary_png" "$source"; then
-            printf 'Error: SVG rasterization failed: %s (width %s)\n' "$source" "$width" >&2
-            conversion_failures=$((conversion_failures + 1))
-            continue
-        fi
-        if ! cwebp -quiet -q "$quality" "$temporary_png" -o "$output"; then
-            printf 'Error: WebP conversion failed: %s -> %s\n' "$source" "$output" >&2
-            rm -f -- "$output"
-            conversion_failures=$((conversion_failures + 1))
-            continue
-        fi
-
-        original_size="$(stat -c '%s' -- "$source")"
-        generated_size="$(stat -c '%s' -- "$output")"
-        printf 'Wallpaper: %s -> %s (%s -> %s bytes; %s px, q%s)\n' \
-            "$source" "${output#"$REPO_ROOT/"}" "$original_size" "$generated_size" "$width" "$quality"
-        generated_webps=$((generated_webps + 1))
-    done
-done
-
-for source in "${screenshot_sources[@]}"; do
-    relative="${source#"$REPO_ROOT/screenshots/"}"
-    stem="${relative%.*}"
-    output="$DIST/screenshots/${stem}.webp"
-    mkdir -p -- "${output%/*}"
-
-    # cwebp keeps the input dimensions unless resize options are supplied.
-    if ! cwebp -quiet -q 82 "$source" -o "$output"; then
-        printf 'Error: screenshot WebP conversion failed: %s -> %s\n' "$source" "$output" >&2
-        rm -f -- "$output"
-        conversion_failures=$((conversion_failures + 1))
-        continue
-    fi
-
-    original_size="$(stat -c '%s' -- "$source")"
-    generated_size="$(stat -c '%s' -- "$output")"
-    printf 'Screenshot: %s -> %s (%s -> %s bytes)\n' \
-        "$source" "${output#"$REPO_ROOT/"}" "$original_size" "$generated_size"
-    generated_webps=$((generated_webps + 1))
-done
-
-printf '\nProcessing summary: %s SVGs copied, %s WebP images generated, %s failures.\n' \
-    "$copied_svgs" "$generated_webps" "$conversion_failures"
-
-if (( conversion_failures > 0 )); then
-    exit 1
-fi
 
 html_escape() {
     local value="$1"
@@ -240,51 +35,202 @@ html_escape() {
     printf '%s' "$value"
 }
 
-image_list="$TEMP_DIR/published-images.list"
-gallery_file="$TEMP_DIR/gallery.html"
-find "$DIST" -type f \
-    \( -iname '*.svg' -o -iname '*.webp' -o -iname '*.png' -o -iname '*.jpg' \
-       -o -iname '*.jpeg' -o -iname '*.gif' -o -iname '*.avif' \) \
-    -print0 > "$image_list"
-sort -z -o "$image_list" "$image_list"
+url_encode_component() {
+    local LC_ALL=C
+    local value="$1" encoded="" character hex i
+    for ((i = 0; i < ${#value}; i++)); do
+        character="${value:i:1}"
+        case "$character" in
+            [a-zA-Z0-9._~-]) encoded+="$character" ;;
+            *) printf -v hex '%%%02X' "'$character"; encoded+="$hex" ;;
+        esac
+    done
+    printf '%s' "$encoded"
+}
 
-: > "$gallery_file"
-current_directory=""
-image_count=0
-while IFS= read -r -d '' image; do
-    relative="${image#"$DIST/"}"
-    directory="${relative%/*}"
-    filename="${relative##*/}"
+require_tools
 
-    if [[ "$directory" != "$current_directory" ]]; then
-        if [[ -n "$current_directory" ]]; then
-            printf '    </div>\n  </section>\n' >> "$gallery_file"
-        fi
-        escaped_directory="$(html_escape "$directory")"
-        printf '  <section>\n    <h2>%s</h2>\n    <div class="gallery">\n' \
-            "$escaped_directory" >> "$gallery_file"
-        current_directory="$directory"
-    fi
-
-    escaped_path="$(html_escape "$relative")"
-    escaped_filename="$(html_escape "$filename")"
-    printf '      <figure><a href="./%s"><img src="./%s" alt="%s" loading="lazy"><figcaption><strong>%s</strong><span>%s</span></figcaption></a></figure>\n' \
-        "$escaped_path" "$escaped_path" "$escaped_filename" "$escaped_filename" "$escaped_path" \
-        >> "$gallery_file"
-    image_count=$((image_count + 1))
-done < "$image_list"
-
-if (( image_count == 0 )); then
-    printf '    <p>No published images found.</p>\n' > "$gallery_file"
-elif [[ -n "$current_directory" ]]; then
-    printf '    </div>\n  </section>\n' >> "$gallery_file"
+if [[ -L "$DIST" ]]; then
+    printf 'Error: refusing to replace symlink: %s\n' "$DIST" >&2
+    exit 1
+fi
+if [[ -e "$DIST" && ! -d "$DIST" ]]; then
+    printf 'Error: expected a directory but found a non-directory: %s\n' "$DIST" >&2
+    exit 1
 fi
 
-awk -v listing="$gallery_file" '
-    /<!-- GENERATED_GALLERY -->/ {
-        while ((getline line < listing) > 0) print line
-        close(listing)
-        next
-    }
-    { print }
-' "$REPO_ROOT/index.html" > "$DIST/index.html"
+TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/catyos-artwork-opt.XXXXXX")"
+trap 'rm -rf -- "$TEMP_DIR"' EXIT
+
+source_list="$TEMP_DIR/source-images.list"
+directory_list="$TEMP_DIR/source-directories.list"
+: > "$source_list"
+: > "$directory_list"
+
+for root in "${SOURCE_ROOTS[@]}"; do
+    source_root="$REPO_ROOT/$root"
+    if [[ -d "$source_root" ]]; then
+        find_images "$source_root" >> "$source_list"
+        find "$source_root" -type d -print0 >> "$directory_list"
+    fi
+done
+sort -z -o "$source_list" "$source_list"
+sort -z -o "$directory_list" "$directory_list"
+
+declare -a planned_outputs=()
+declare -a planned_sources=()
+plan_output() {
+    local output="$1" source="$2" i
+    for ((i = 0; i < ${#planned_outputs[@]}; i++)); do
+        if [[ "${planned_outputs[$i]}" == "$output" ]]; then
+            printf 'Error: output collision:\n  %s\n  %s\n  -> %s\n' \
+                "${planned_sources[$i]}" "$source" "$output" >&2
+            return 1
+        fi
+    done
+    planned_outputs+=("$output")
+    planned_sources+=("$source")
+}
+
+while IFS= read -r -d '' source; do
+    relative="${source#"$REPO_ROOT/"}"
+    case "$relative" in
+        wallpapers/website/*)
+            stem="${relative%.*}"
+            for width in "${WALLPAPER_WIDTHS[@]}"; do
+                plan_output "$DIST/${stem}-${width}.webp" "$source"
+            done
+            ;;
+        *)
+            plan_output "$DIST/$relative" "$source"
+            ;;
+    esac
+done < "$source_list"
+
+rm -rf -- "$DIST"
+mkdir -p -- "$DIST"
+
+while IFS= read -r -d '' source_directory; do
+    relative="${source_directory#"$REPO_ROOT/"}"
+    mkdir -p -- "$DIST/$relative"
+done < "$directory_list"
+
+copied_images=0
+generated_webps=0
+while IFS= read -r -d '' source; do
+    relative="${source#"$REPO_ROOT/"}"
+    case "$relative" in
+        wallpapers/website/*)
+            stem="${relative%.*}"
+            extension="${relative##*.}"
+            extension="${extension,,}"
+            for i in "${!WALLPAPER_WIDTHS[@]}"; do
+                width="${WALLPAPER_WIDTHS[$i]}"
+                quality="${WALLPAPER_QUALITIES[$i]}"
+                output="$DIST/${stem}-${width}.webp"
+                mkdir -p -- "${output%/*}"
+
+                if [[ "$extension" == svg ]]; then
+                    temporary_png="$(mktemp "$TEMP_DIR/wallpaper.XXXXXX.png")"
+                    if ! rsvg-convert -f png -w "$width" -o "$temporary_png" "$source"; then
+                        printf 'Error: SVG rasterization failed: %s (width %s)\n' \
+                            "$source" "$width" >&2
+                        exit 1
+                    fi
+                    if ! cwebp -quiet -q "$quality" "$temporary_png" -o "$output"; then
+                        printf 'Error: WebP conversion failed: %s -> %s\n' \
+                            "$source" "$output" >&2
+                        exit 1
+                    fi
+                else
+                    if ! cwebp -quiet -q "$quality" -resize "$width" 0 "$source" -o "$output"; then
+                        printf 'Error: WebP conversion failed: %s -> %s\n' \
+                            "$source" "$output" >&2
+                        exit 1
+                    fi
+                fi
+                printf 'Wallpaper: %s -> %s (%s px, q%s)\n' \
+                    "$source" "${output#"$REPO_ROOT/"}" "$width" "$quality"
+                generated_webps=$((generated_webps + 1))
+            done
+            ;;
+        *)
+            output="$DIST/$relative"
+            mkdir -p -- "${output%/*}"
+            if ! cp -- "$source" "$output"; then
+                printf 'Error: failed to copy image: %s -> %s\n' "$source" "$output" >&2
+                exit 1
+            fi
+            printf 'Copied image: %s -> %s\n' "$source" "${output#"$REPO_ROOT/"}"
+            copied_images=$((copied_images + 1))
+            ;;
+    esac
+done < "$source_list"
+
+index_directories="$TEMP_DIR/index-directories.list"
+find "$DIST" -type d -print0 > "$index_directories"
+sort -z -o "$index_directories" "$index_directories"
+
+index_pages=0
+while IFS= read -r -d '' directory; do
+    relative_directory="${directory#"$DIST"}"
+    title_path="${relative_directory#/}"
+    if [[ -n "$title_path" ]]; then
+        title_path="/$title_path/"
+    else
+        title_path="/"
+    fi
+    escaped_title="$(html_escape "Index of $title_path")"
+
+    parent_file="$TEMP_DIR/parent.html"
+    entries_file="$TEMP_DIR/entries.html"
+    child_directories="$TEMP_DIR/child-directories.list"
+    child_images="$TEMP_DIR/child-images.list"
+    : > "$parent_file"
+    : > "$entries_file"
+
+    if [[ -n "$relative_directory" ]]; then
+        printf '  <a href="../">../</a>\n' > "$parent_file"
+    fi
+
+    find "$directory" -mindepth 1 -maxdepth 1 -type d -print0 > "$child_directories"
+    sort -z -o "$child_directories" "$child_directories"
+    while IFS= read -r -d '' child; do
+        name="${child##*/}"
+        escaped_name="$(html_escape "$name")"
+        encoded_name="$(url_encode_component "$name")"
+        printf '  <a href="./%s/">%s/</a>\n' "$encoded_name" "$escaped_name" >> "$entries_file"
+    done < "$child_directories"
+
+    find "$directory" -mindepth 1 -maxdepth 1 -type f \
+        \( -iname '*.svg' -o -iname '*.png' -o -iname '*.jpg' \
+           -o -iname '*.jpeg' -o -iname '*.webp' -o -iname '*.tif' \
+           -o -iname '*.tiff' \) \
+        -print0 > "$child_images"
+    sort -z -o "$child_images" "$child_images"
+    while IFS= read -r -d '' image; do
+        name="${image##*/}"
+        escaped_name="$(html_escape "$name")"
+        encoded_name="$(url_encode_component "$name")"
+        printf '  <a href="./%s">%s</a>\n' "$encoded_name" "$escaped_name" >> "$entries_file"
+    done < "$child_images"
+
+    awk -v title="$escaped_title" -v parent="$parent_file" -v entries="$entries_file" '
+        /<!-- INDEX_TITLE -->/ { printf "%s\n", title; next }
+        /<!-- PARENT_ENTRY -->/ {
+            while ((getline line < parent) > 0) print line
+            close(parent)
+            next
+        }
+        /<!-- DIRECTORY_ENTRIES -->/ {
+            while ((getline line < entries) > 0) print line
+            close(entries)
+            next
+        }
+        { print }
+    ' "$REPO_ROOT/index.html" > "$directory/index.html"
+    index_pages=$((index_pages + 1))
+done < "$index_directories"
+
+printf '\nBuild complete: %s images copied, %s wallpaper variants generated, %s directory indexes created.\n' \
+    "$copied_images" "$generated_webps" "$index_pages"

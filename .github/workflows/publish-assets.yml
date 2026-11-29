@@ -5,9 +5,13 @@ on:
     branches:
       - main
     paths:
-      - 'branding/logos/**'
-      - 'wallpapers/website/**'
+      - 'branding/**'
+      - 'wallpapers/**'
+      - 'boot/**'
+      - 'desktop/**'
+      - 'login-screen/**'
       - 'screenshots/**'
+      - 'fonts/**'
       - 'index.html'
       - 'scripts/optimize-assets.sh'
       - '.github/workflows/publish-assets.yml'
@@ -44,35 +48,77 @@ jobs:
           set -euo pipefail
 
           test -s dist/index.html || {
-            echo "Generated gallery is missing or empty: dist/index.html" >&2
+            echo "Root directory index is missing or empty: dist/index.html" >&2
             exit 1
           }
 
-          test -s dist/branding/logos/favicon/1.svg || {
-            echo "Required favicon is missing or empty: dist/branding/logos/favicon/1.svg" >&2
-            exit 1
-          }
+          source_list="$RUNNER_TEMP/source-images.list"
+          : > "$source_list"
+          for root in branding wallpapers boot desktop login-screen screenshots fonts; do
+            if [[ -d "$root" ]]; then
+              find "$root" -type f \
+                \( -iname '*.svg' -o -iname '*.png' -o -iname '*.jpg' \
+                   -o -iname '*.jpeg' -o -iname '*.webp' -o -iname '*.tif' \
+                   -o -iname '*.tiff' \) \
+                -print0 >> "$source_list"
+            fi
+          done
 
-          source_list="$RUNNER_TEMP/website-wallpapers.list"
-          find wallpapers/website -type f -iname '*.svg' -print0 > "$source_list"
-          mapfile -d '' -t wallpapers < "$source_list"
+          while IFS= read -r -d '' source; do
+            case "$source" in
+              wallpapers/website/*)
+                relative="${source#wallpapers/website/}"
+                stem="${relative%.*}"
+                if [[ -e "dist/wallpapers/website/$relative" ]]; then
+                  echo "Original website wallpaper was published: $source" >&2
+                  exit 1
+                fi
+                for width in 480 960 1920; do
+                  output="dist/wallpapers/website/${stem}-${width}.webp"
+                  if [[ ! -s "$output" ]]; then
+                    echo "Expected wallpaper variant is missing or empty: $output" >&2
+                    exit 1
+                  fi
+                done
+                ;;
+              *)
+                output="dist/$source"
+                if [[ ! -s "$output" ]] || ! cmp -s -- "$source" "$output"; then
+                  echo "Original image is missing or was modified: $source" >&2
+                  exit 1
+                fi
+                ;;
+            esac
+          done < "$source_list"
 
-          if (( ${#wallpapers[@]} == 0 )); then
-            echo "No SVG wallpapers found in wallpapers/website/." >&2
+          directory_list="$RUNNER_TEMP/artwork-directories.list"
+          : > "$directory_list"
+          for root in branding wallpapers boot desktop login-screen screenshots fonts; do
+            if [[ -d "$root" ]]; then
+              find "$root" -type d -print0 >> "$directory_list"
+            fi
+          done
+          while IFS= read -r -d '' directory; do
+            if [[ ! -s "dist/$directory/index.html" ]]; then
+              echo "Directory index is missing or empty: dist/$directory/index.html" >&2
+              exit 1
+            fi
+          done < "$directory_list"
+
+          if find dist/wallpapers/website -type f -iname '*.svg' -print -quit | grep -q .; then
+            echo "Original SVG wallpapers must not be published." >&2
             exit 1
           fi
 
-          for source in "${wallpapers[@]}"; do
-            relative="${source#wallpapers/website/}"
-            stem="${relative%.*}"
-            for width in 480 960 1920; do
-              output="dist/wallpapers/website/${stem}-${width}.webp"
-              if [[ ! -s "$output" ]]; then
-                echo "Expected wallpaper variant is missing or empty: $output" >&2
-                exit 1
-              fi
-            done
-          done
+          unexpected_file="$(find dist -type f ! -name index.html \
+            ! \( -iname '*.svg' -o -iname '*.png' -o -iname '*.jpg' \
+                 -o -iname '*.jpeg' -o -iname '*.webp' -o -iname '*.tif' \
+                 -o -iname '*.tiff' \) \
+            -print -quit)"
+          if [[ -n "$unexpected_file" ]]; then
+            echo "Unexpected non-image file in Pages output: $unexpected_file" >&2
+            exit 1
+          fi
 
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5
