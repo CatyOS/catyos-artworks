@@ -7,7 +7,7 @@ DIST="$REPO_ROOT/dist"
 
 require_tools() {
     local tool
-    for tool in dirname find mkdir cp mktemp rm stat rsvg-convert cwebp; do
+    for tool in dirname find mkdir cp mktemp rm stat sort awk rsvg-convert cwebp; do
         if ! command -v "$tool" >/dev/null 2>&1; then
             printf 'Error: required tool not found: %s\n' "$tool" >&2
             exit 1
@@ -230,3 +230,61 @@ printf '\nProcessing summary: %s SVGs copied, %s WebP images generated, %s failu
 if (( conversion_failures > 0 )); then
     exit 1
 fi
+
+html_escape() {
+    local value="$1"
+    value="${value//&/\&amp;}"
+    value="${value//</\&lt;}"
+    value="${value//>/\&gt;}"
+    value="${value//\"/\&quot;}"
+    printf '%s' "$value"
+}
+
+image_list="$TEMP_DIR/published-images.list"
+gallery_file="$TEMP_DIR/gallery.html"
+find "$DIST" -type f \
+    \( -iname '*.svg' -o -iname '*.webp' -o -iname '*.png' -o -iname '*.jpg' \
+       -o -iname '*.jpeg' -o -iname '*.gif' -o -iname '*.avif' \) \
+    -print0 > "$image_list"
+sort -z -o "$image_list" "$image_list"
+
+: > "$gallery_file"
+current_directory=""
+image_count=0
+while IFS= read -r -d '' image; do
+    relative="${image#"$DIST/"}"
+    directory="${relative%/*}"
+    filename="${relative##*/}"
+
+    if [[ "$directory" != "$current_directory" ]]; then
+        if [[ -n "$current_directory" ]]; then
+            printf '    </div>\n  </section>\n' >> "$gallery_file"
+        fi
+        escaped_directory="$(html_escape "$directory")"
+        printf '  <section>\n    <h2>%s</h2>\n    <div class="gallery">\n' \
+            "$escaped_directory" >> "$gallery_file"
+        current_directory="$directory"
+    fi
+
+    escaped_path="$(html_escape "$relative")"
+    escaped_filename="$(html_escape "$filename")"
+    printf '      <figure><a href="./%s"><img src="./%s" alt="%s" loading="lazy"><figcaption><strong>%s</strong><span>%s</span></figcaption></a></figure>\n' \
+        "$escaped_path" "$escaped_path" "$escaped_filename" "$escaped_filename" "$escaped_path" \
+        >> "$gallery_file"
+    image_count=$((image_count + 1))
+done < "$image_list"
+
+if (( image_count == 0 )); then
+    printf '    <p>No published images found.</p>\n' > "$gallery_file"
+elif [[ -n "$current_directory" ]]; then
+    printf '    </div>\n  </section>\n' >> "$gallery_file"
+fi
+
+awk -v listing="$gallery_file" '
+    /<!-- GENERATED_GALLERY -->/ {
+        while ((getline line < listing) > 0) print line
+        close(listing)
+        next
+    }
+    { print }
+' "$REPO_ROOT/index.html" > "$DIST/index.html"

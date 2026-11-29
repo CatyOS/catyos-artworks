@@ -8,6 +8,7 @@ on:
       - 'branding/logos/**'
       - 'wallpapers/website/**'
       - 'screenshots/**'
+      - 'index.html'
       - 'scripts/optimize-assets.sh'
       - '.github/workflows/publish-assets.yml'
   workflow_dispatch:
@@ -41,6 +42,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
+          test -s dist/index.html || {
+            echo "Generated gallery is missing or empty: dist/index.html" >&2
+            exit 1
+          }
 
           test -s dist/branding/logos/favicon/1.svg || {
             echo "Required favicon is missing or empty: dist/branding/logos/favicon/1.svg" >&2
